@@ -52,3 +52,6 @@ func (a *Adapter) DisplayType() string {
 func (a *Adapter) IsReady() bool {
 	return true
 }
+
+func (a *Adapter) IsEndpoint() {
+}

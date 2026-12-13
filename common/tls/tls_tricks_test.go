@@ -81,13 +81,13 @@ func TestMixedCaseSNI(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			name := newTestClient(t, tc.options).ServerName()
+			name := wireServerName(t, newTestClient(t, tc.options))
 			if name == "www.example.com" || !strings.EqualFold(name, "www.example.com") {
 				t.Fatalf("server name %q, want a mixed-case www.example.com", name)
 			}
 		})
 	}
-	if name := newTestClient(t, option.OutboundTLSOptions{}).ServerName(); name != "www.example.com" {
+	if name := wireServerName(t, newTestClient(t, option.OutboundTLSOptions{})); name != "www.example.com" {
 		t.Fatalf("without the trick the name changed to %q", name)
 	}
 	reality := option.OutboundTLSOptions{
@@ -98,7 +98,7 @@ func TestMixedCaseSNI(t *testing.T) {
 	if config, err := NewUTLSClient(context.Background(), logger.NOP(), "", withServerName(reality)); err != nil {
 		skipWithoutUTLS(t, err)
 		t.Fatal(err)
-	} else if name := config.ServerName(); name != "www.example.com" {
+	} else if name := wireServerName(t, config); name != "www.example.com" {
 		t.Fatalf("REALITY name changed to %q; REALITY servers match it case-sensitively", name)
 	}
 	for _, name := range []string{"1.2.3.4", "2001:db8::1", "123.456"} {
@@ -109,6 +109,23 @@ func TestMixedCaseSNI(t *testing.T) {
 			}
 		})
 	}
+}
+
+// wireServerName is the name the ClientHello carries. Since sing-box 1.14,
+// ServerName() reports the configured name and the mixed-case form is only
+// written into the TLS config used on the wire.
+func wireServerName(t *testing.T, config Config) string {
+	t.Helper()
+	switch c := config.(type) {
+	case *STDClientConfig:
+		return c.config.ServerName
+	case *UTLSClientConfig:
+		return c.config.ServerName
+	case *RealityClientConfig:
+		return c.uClient.config.ServerName
+	}
+	t.Fatalf("unexpected config type %T", config)
+	return ""
 }
 
 func withServerName(options option.OutboundTLSOptions) option.OutboundTLSOptions {

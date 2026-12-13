@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"io"
 	"net"
 	"time"
 
@@ -12,7 +13,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	tun "github.com/sagernet/sing-tun"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -80,7 +80,18 @@ func (s *Balancer) Strategy() string {
 	return s.options.Strategy
 }
 
-func (s *Balancer) Start() error {
+func (s *Balancer) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	switch stage {
+	case adapter.StartStateStart:
+		scope.Add(s.Close)
+		return s.start()
+	case adapter.StartStatePostStart:
+		go s.worker()
+	}
+	return nil
+}
+
+func (s *Balancer) start() error {
 	s.monitor = monitoring.Get(s.ctx)
 	s.logger.Info("starting load balance, monitoring enabled: ", s.monitor != nil)
 	outbounds := make([]adapter.Outbound, 0, len(s.tags))
@@ -103,12 +114,6 @@ func (s *Balancer) Start() error {
 	default:
 		return E.New("unknown load balance strategy: ", s.options.Strategy)
 	}
-
-	return nil
-}
-
-func (s *Balancer) PostStart() error {
-	go s.worker()
 
 	return nil
 }
@@ -164,6 +169,24 @@ func (s *Balancer) All() []string {
 	return s.tags
 }
 
+// SelectsPerConnection marks the balancer as a per-connection group: the
+// router hands it each connection instead of following Selected. //H
+func (s *Balancer) SelectsPerConnection() {}
+
+// Selected reports the strategy's current pick, for display and URL tests.
+func (s *Balancer) Selected(network string) adapter.Outbound {
+	tag := s.Now()
+	if tag == "" {
+		return nil
+	}
+	outbound, _ := s.outbound.Outbound(tag)
+	return outbound
+}
+
+func (s *Balancer) AttachConnection(closer io.Closer) func() {
+	return s.interruptGroup.Add(closer, true)
+}
+
 func (s *Balancer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	metadata := adapter.ContextFrom(ctx)
 	if metadata == nil {
@@ -209,37 +232,34 @@ func (s *Balancer) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return nil, err
 }
 
-func (s *Balancer) NewConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx = interrupt.ContextWithIsExternalConnection(ctx)
+func (s *Balancer) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
 	selected := s.strategyFn.Select(metadata, metadata.Network, true)
+	if selected == nil {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("missing supported outbound"))
+		return
+	}
+	metadata.SetRealOutbound(selected.Tag())
 	conn = s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx))
-	if outboundHandler, isHandler := selected.(adapter.ConnectionHandlerEx); isHandler {
-		outboundHandler.NewConnectionEx(ctx, conn, metadata, onClose)
+	if outboundHandler, isHandler := selected.(adapter.ConnectionHandler); isHandler {
+		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
 	} else {
 		s.connection.NewConnection(ctx, selected, conn, metadata, onClose)
 	}
 }
 
-func (s *Balancer) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx = interrupt.ContextWithIsExternalConnection(ctx)
+func (s *Balancer) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
 	selected := s.strategyFn.Select(metadata, metadata.Network, true)
 	if selected == nil {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("missing supported outbound"))
 		return
 	}
 	metadata.SetRealOutbound(selected.Tag())
 	conn = s.interruptGroup.NewSingPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx))
-	if outboundHandler, isHandler := selected.(adapter.PacketConnectionHandlerEx); isHandler {
-		outboundHandler.NewPacketConnectionEx(ctx, conn, metadata, onClose)
+	if outboundHandler, isHandler := selected.(adapter.PacketConnectionHandler); isHandler {
+		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
 	} else {
 		s.connection.NewPacketConnection(ctx, selected, conn, metadata, onClose)
 	}
-}
-
-func (s *Balancer) NewDirectRouteConnection(metadata adapter.InboundContext, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
-	selected := s.strategyFn.Select(metadata, metadata.Network, true)
-	if selected == nil {
-		return nil, E.New(metadata.Network, " is not supported by outbound: ")
-	}
-	metadata.SetRealOutbound(selected.Tag())
-	return selected.(adapter.DirectRouteOutbound).NewDirectRouteConnection(metadata, routeContext, timeout)
 }

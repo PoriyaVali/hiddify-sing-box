@@ -242,7 +242,7 @@ func TestDefaultDialerAppliesTLSFragment(t *testing.T) {
 				received <- data
 			}()
 
-			dialer, err := NewDefault(context.Background(), option.DialerOptions{TLSFragment: tc.options})
+			dialer, err := NewDefault(context.Background(), option.DialerOptions{AbstractDialerOptions: option.AbstractDialerOptions{TLSFragment: tc.options}})
 			if err != nil {
 				t.Fatal(err)
 			}

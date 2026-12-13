@@ -51,8 +51,9 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 	}, nil
 }
 
-func (m *Transport) Start(stage adapter.StartStage) error {
+func (m *Transport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage == adapter.StartStateStart {
+		scope.Add(m.Close)
 		for _, tag := range m.serverTags {
 			transport, found := m.manager.Transport(tag)
 			if !found {
@@ -269,4 +270,10 @@ func hasRequestedAnswer(response, request *mDNS.Msg) bool {
 		}
 	}
 	return false
+}
+
+func (m *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	go func() {
+		callback(m.Exchange(ctx, message))
+	}()
 }

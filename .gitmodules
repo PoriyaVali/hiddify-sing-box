@@ -7,6 +7,3 @@
 [submodule "replace/psiphon-tls"]
 	path = replace/psiphon-tls
 	url = git@github.com:hiddify/psiphon-tls
-[submodule "replace/wireguard-go"]
-	path = replace/wireguard-go
-	url = git@github.com:hiddify/wireguard-go

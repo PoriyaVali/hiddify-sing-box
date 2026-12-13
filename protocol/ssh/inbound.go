@@ -119,10 +119,11 @@ func NewInbound(
 }
 
 // Start listener
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	scope.Add(h.Close)
 
 	if err := h.listener.Start(); err != nil {
 		return err
@@ -132,7 +133,7 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 }
 
 //nolint:staticcheck
-func (h *Inbound) NewConnectionEx(ctx context.Context, rawConn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+func (h *Inbound) NewConnection(ctx context.Context, rawConn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = log.ContextWithNewID(ctx)
 	h.logger.Debug("getting connection", fmt.Sprint(metadata))
 	sshConn, chans, reqs, err := ssh.NewServerConn(rawConn, h.config)

@@ -16,7 +16,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
@@ -32,6 +31,7 @@ type WARPEndpoint struct {
 	endpoint.Adapter
 	endpoint     adapter.Endpoint
 	startHandler func()
+	scope        *adapter.Scope //H: owns the inner endpoint once it is built
 
 	mtx sync.Mutex
 }
@@ -46,6 +46,7 @@ func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.Cont
 	}
 	warpEndpoint := &WARPEndpoint{
 		Adapter: endpoint.NewAdapter(C.TypeWARP, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
+		scope:   adapter.NewScope(ctx, logger),
 	}
 	uniqueId := options.UniqueIdentifier
 	if uniqueId == "" {
@@ -139,13 +140,11 @@ func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.Cont
 			logger.ErrorContext(ctx, err)
 			return
 		}
-		if err = warpEndpoint.endpoint.Start(adapter.StartStateStart); err != nil {
-			logger.ErrorContext(ctx, err)
-			return
-		}
-		if err = warpEndpoint.endpoint.Start(adapter.StartStatePostStart); err != nil {
-			logger.ErrorContext(ctx, err)
-			return
+		for _, stage := range []adapter.StartStage{adapter.StartStateInitialize, adapter.StartStateStart, adapter.StartStatePostStart} {
+			if err = warpEndpoint.scope.Start("endpoint/warp-inner["+tag+"]", warpEndpoint.endpoint, stage); err != nil {
+				logger.ErrorContext(ctx, err)
+				return
+			}
 		}
 	}
 	return warpEndpoint, nil
@@ -194,16 +193,17 @@ func (w *WARPEndpoint) IsReady() bool {
 	}
 	return w.endpoint.IsReady()
 }
-func (w *WARPEndpoint) Start(stage adapter.StartStage) error {
+func (w *WARPEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStatePostStart {
 		return nil
 	}
+	scope.Add(w.Close)
 	go w.startHandler()
 	return nil
 }
 
 func (w *WARPEndpoint) Close() error {
-	return common.Close(w.endpoint)
+	return w.scope.Close()
 }
 
 func (w *WARPEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

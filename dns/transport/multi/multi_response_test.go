@@ -18,7 +18,7 @@ type responseTestTransport struct {
 	delay    time.Duration
 }
 
-func (*responseTestTransport) Start(adapter.StartStage) error { return nil }
+func (*responseTestTransport) Start(adapter.StartStage, *adapter.Scope) error { return nil }
 func (*responseTestTransport) Close() error                   { return nil }
 func (*responseTestTransport) Reset()                         {}
 func (t *responseTestTransport) Exchange(ctx context.Context, _ *D.Msg) (*D.Msg, error) {
@@ -71,4 +71,10 @@ func TestNegativeDNSAndLANArePreserved(t *testing.T) {
 			t.Fatalf("negative=%v: %v %v", negative, got, err)
 		}
 	}
+}
+
+func (t *responseTestTransport) ExchangeAsync(ctx context.Context, message *D.Msg, callback func(response *D.Msg, err error)) {
+	go func() {
+		callback(t.Exchange(ctx, message))
+	}()
 }

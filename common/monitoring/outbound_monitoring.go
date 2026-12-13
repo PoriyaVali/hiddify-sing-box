@@ -23,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/hiddify/ipinfo"
 	"github.com/sagernet/sing/common/x/list"
 
+	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/json/badoption"
 	N "github.com/sagernet/sing/common/network"
@@ -114,7 +115,7 @@ type OutboundMonitoring struct {
 }
 
 // InterfaceUpdated implements [adapter.InterfaceUpdateListener].
-func (m *OutboundMonitoring) InterfaceUpdated() {
+func (m *OutboundMonitoring) InterfaceUpdated(ctx context.Context) {
 	m.startCycleOnce()
 }
 
@@ -213,6 +214,10 @@ func (m *OutboundMonitoring) RoutedConnection(ctx context.Context, conn net.Conn
 	m.Touch()
 	return conn
 }
+func (m *OutboundMonitoring) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) tun.FlowTracker {
+	m.Touch()
+	return nil
+}
 func (m *OutboundMonitoring) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
 	m.Touch()
 	return conn
@@ -244,8 +249,6 @@ func NewOutboundMonitoring(ctx context.Context, logger log.ContextLogger, option
 	var history adapter.URLTestHistoryStorage
 	if historyFromCtx := service.PtrFromContext[urltest.HistoryStorage](ctx); historyFromCtx != nil {
 		history = historyFromCtx
-	} else if clashServer := service.FromContext[adapter.ClashServer](ctx); clashServer != nil {
-		history = clashServer.HistoryStorage()
 	} else {
 		history = urltest.NewHistoryStorage()
 	}
@@ -287,10 +290,11 @@ func NewOutboundMonitoring(ctx context.Context, logger log.ContextLogger, option
 	return m, nil
 }
 
-func (m *OutboundMonitoring) Start(stage adapter.StartStage) error {
+func (m *OutboundMonitoring) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	m.logger.Info("starting outbound monitoring ", stage)
 	switch stage {
 	case adapter.StartStateInitialize:
+		scope.Add(m.Close)
 		m.cache = service.FromContext[adapter.CacheFile](m.ctx)
 
 		for _, outbound := range m.outboundManager.Outbounds() {
@@ -989,9 +993,8 @@ func (m *OutboundMonitoring) emitGroupEventThrottled(groupTag string, since time
 //	}
 func RealTag(detour adapter.Outbound) string {
 	if group, isGroup := detour.(adapter.OutboundGroup); isGroup {
-		tag := group.Now()
-		if tag != "" {
-			return tag
+		if selected := group.Selected(N.NetworkTCP); selected != nil {
+			return selected.Tag()
 		}
 	}
 	return detour.Tag()
