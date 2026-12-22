@@ -83,9 +83,16 @@ func (c *STDClientConfig) STDConfig() (*STDConfig, error) {
 	return c.config, nil
 }
 
+func (c *STDClientConfig) adaptiveMirage(conn net.Conn) *tf.AdaptiveMirageConn { //H
+	if !c.mirage || !c.mirageAuto {
+		return nil
+	}
+	return tf.NewAdaptiveMirageConn(conn, tf.MirageAutoBook(c.mirageOffset, c.mirageRecords, c.mirageCoalesce), c.serverName)
+}
+
 func (c *STDClientConfig) Client(conn net.Conn) (Conn, error) {
-	if c.mirage && c.mirageAuto { //H
-		conn = tf.NewAdaptiveMirageConn(conn, tf.MirageAutoBook(c.mirageOffset, c.mirageRecords, c.mirageCoalesce), c.serverName)
+	if mirageConn := adaptiveMirageConn(c, conn); mirageConn != nil { //H
+		conn = mirageConn
 	} else if c.mirage { //H
 		conn = tf.NewMirageConn(conn, c.mirageOffset, c.mirageRecords, c.mirageCoalesce)
 	} else if c.fragment || c.recordFragment {

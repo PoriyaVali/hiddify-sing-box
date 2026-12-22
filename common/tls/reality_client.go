@@ -130,6 +130,10 @@ func (e *RealityClientConfig) Client(conn net.Conn) (Conn, error) {
 	return ClientHandshake(context.Background(), conn, e)
 }
 
+func (e *RealityClientConfig) adaptiveMirage(conn net.Conn) *tf.AdaptiveMirageConn { //H
+	return e.uClient.adaptiveMirage(conn)
+}
+
 func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (aTLS.Conn, error) {
 	uConfig := e.uClient.config.Clone()
 	var nowTime time.Time
@@ -150,8 +154,8 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	// server name sat in the clear for the censor to match on — which is why a
 	// borrowed site that is blocked from Iran killed the node. Splitting the
 	// ClientHello here hides that name, freeing the choice of borrowed site.
-	if e.uClient.mirage && e.uClient.mirageAuto {
-		conn = tf.NewAdaptiveMirageConn(conn, tf.MirageAutoBook(e.uClient.mirageOffset, e.uClient.mirageRecords, e.uClient.mirageCoalesce), uConfig.ServerName)
+	if mirageConn := adaptiveMirageConn(e, conn); mirageConn != nil {
+		conn = mirageConn
 	} else if e.uClient.mirage {
 		conn = tf.NewMirageConn(conn, e.uClient.mirageOffset, e.uClient.mirageRecords, e.uClient.mirageCoalesce)
 	}

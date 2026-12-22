@@ -22,11 +22,12 @@ import (
 // bursts, so it took about ten minutes to settle.
 //
 // Adaptive Mirage learns from the connections that are being made anyway, so
-// it adds no attempts of its own. Each new ClientHello goes out in the shape
-// that last worked for that server. The connection watches for the server's
-// first reply: bytes back mean the shape got through; a reset, an early close
-// or silence means it did not, and the next connection to that server uses the
-// next shape:
+// it needs no probes. Each new ClientHello goes out in the shape that last
+// worked for that server. The connection watches for the server's first reply: a
+// TLS handshake record back means the shape got through; a reset, an early
+// close, a TLS alert or silence means it did not, and the next connection to
+// that server uses the next shape. A dial whose own hello is dropped makes that
+// next connection itself, one and no more (see mirage_dialer.go in common/tls):
 //
 //   - A shape that has worked needs two failures in a row before it is dropped
 //     (one stray timeout on a weak network must not move a good shape); a shape
@@ -36,7 +37,8 @@ import (
 //     start, so after a network change one server's discovery spreads.
 //   - It never runs out: after every fragmented form, the last candidate is the
 //     untouched ClientHello - a network that drops every fragment but lets the
-//     name through still connects - and then the cycle starts again.
+//     name through still connects, and so does a server that does not take a
+//     hello in more than one record - and then the cycle starts again.
 //
 // Nothing here can make a dead server answer, and a server that refuses every
 // shape will cycle through them; what it guarantees is that no single shape a
@@ -93,10 +95,17 @@ const (
 	// mirageSilence is how long a ClientHello may go unanswered before the
 	// shape is counted as dropped. The connection itself keeps waiting; only
 	// the next connections change shape. Real ServerHellos arrive within one
-	// or two round trips, so five seconds of nothing is a drop, not latency.
+	// or two round trips, so three seconds of nothing is a drop, not latency.
 	// It is also the line between a caller giving up on its own connection
 	// (no verdict) and a drop.
-	mirageSilence        = 5 * time.Second
+	//
+	// It has to be well below the patience of the callers. It was five
+	// seconds, and five seconds are all mihomo gives a whole dial and the
+	// outbound monitor a whole URL test: both always gave up first, counted
+	// for nothing, and a shape met with silence was never left. Three leave two
+	// for the dial before the hello. An answer that takes longer still is not
+	// lost: it takes the verdict back (see report).
+	mirageSilence        = 3 * time.Second
 	mirageProvenFailures = 2
 	mirageBookMaxEntries = 1024
 )
@@ -115,6 +124,7 @@ type mirageBookEntry struct {
 	index    int
 	failures int
 	proven   bool
+	refused  bool // the server answered a cut hello with an alert
 	used     time.Time
 }
 
@@ -183,9 +193,25 @@ func (b *MirageBook) evictOldest() {
 	delete(b.entries, oldestKey)
 }
 
+// refuse is a failure that was the server's own: it read the hello and answered
+// with an alert. Nothing about the network follows from that, so what this
+// server settles on in the end is not where others start.
+func (b *MirageBook) refuse(key string, index int) {
+	b.mu.Lock()
+	if entry := b.entries[key]; entry != nil && entry.index == index {
+		entry.refused = true
+	}
+	b.mu.Unlock()
+	b.report(key, index, false)
+}
+
 // report records the verdict for a connection that used candidate index. A
-// verdict about a shape the server has already moved off is ignored, so a
-// burst of failures from connections opened together moves it only once.
+// failure of a shape the server has already moved off is ignored, so a burst
+// of failures from connections opened together moves it only once. A success
+// of one is not, unless another shape has worked since: it was the failure
+// that said nothing about the shape - an answer that took longer than the
+// silence limit, or one lost connection out of several - so the server goes
+// back to it.
 func (b *MirageBook) report(key string, index int, ok bool) {
 	// The verdict is logged after the lock is released.
 	var event func()
@@ -197,15 +223,21 @@ func (b *MirageBook) report(key string, index int, ok bool) {
 		}
 	}()
 	entry := b.entries[key]
-	if entry == nil || entry.index != index {
+	if entry == nil || entry.index != index && (!ok || entry.proven) {
 		return
 	}
 	shape := b.candidates[index]
 	if ok {
 		first := !entry.proven
+		entry.index = index
 		entry.failures = 0
 		entry.proven = true
-		b.hint = index
+		if !shape.Off {
+			entry.refused = false
+		}
+		if !entry.refused {
+			b.hint = index
+		}
 		if first {
 			// A warning, though it is good news: apps run the core at warn,
 			// and without this line a shape that works at once leaves no trace
@@ -311,8 +343,34 @@ var mirageLog = func(level mirageLevel, message string) {
 const (
 	mirageIdle int32 = iota
 	mirageAwaiting
+	mirageOverdue // counted as a failure for its silence; an answer changes that
 	mirageSettled
 )
+
+type mirageVerdict int
+
+const (
+	mirageNoVerdict mirageVerdict = iota
+	mirageDropped
+	mirageRefused
+	mirageThrough
+)
+
+// mirageAnswer is what the server's first bytes say about the hello. A server
+// that took it answers with a handshake record. An alert is a refusal: not
+// every server takes a ClientHello in more than one record, and counting its
+// alert as an answer kept such a server on a shape that can never work. A
+// warning (level 1, as unrecognized_name is) comes before a ServerHello, not
+// instead of one.
+func mirageAnswer(b []byte) mirageVerdict {
+	switch {
+	case b[0] == 22, b[0] == 21 && len(b) > 5 && b[5] == 1:
+		return mirageThrough
+	case b[0] == 21:
+		return mirageRefused
+	}
+	return mirageDropped
+}
 
 // AdaptiveMirageConn sends the first ClientHello in the shape its book picks
 // for the server and reports how the server answered.
@@ -328,10 +386,14 @@ type AdaptiveMirageConn struct {
 	writeErr     error
 	applied      bool
 
-	state   atomic.Int32
-	closed  atomic.Bool
-	timer   atomic.Pointer[time.Timer]
-	helloAt atomic.Int64
+	onOverdue func()
+
+	state     atomic.Int32
+	verdictMu sync.Mutex    // keeps the reports of one conn in the order of its states
+	verdict   mirageVerdict // guarded by verdictMu
+	closed    atomic.Bool
+	timer     atomic.Pointer[time.Timer]
+	helloAt   atomic.Int64
 }
 
 // NewAdaptiveMirageConn wraps conn. serverName is part of the key because a
@@ -343,6 +405,26 @@ func NewAdaptiveMirageConn(conn net.Conn, book *MirageBook, serverName string) *
 		key += "|" + addr.String()
 	}
 	return &AdaptiveMirageConn{Conn: conn, book: book, key: key}
+}
+
+// OnOverdue has f called, on a goroutine of its own, when the server has left the
+// hello unanswered for the silence limit. It has to be set before the first
+// write.
+func (c *AdaptiveMirageConn) OnOverdue(f func()) { c.onOverdue = f }
+
+// Dropped reports whether the hello has met a reset, a close, an alert or
+// silence in place of an answer: a new connection to the server may do better.
+func (c *AdaptiveMirageConn) Dropped() bool {
+	c.verdictMu.Lock()
+	defer c.verdictMu.Unlock()
+	return c.verdict == mirageDropped || c.verdict == mirageRefused
+}
+
+// Answered reports whether the server has taken the hello.
+func (c *AdaptiveMirageConn) Answered() bool {
+	c.verdictMu.Lock()
+	defer c.verdictMu.Unlock()
+	return c.verdict == mirageThrough
 }
 
 func (c *AdaptiveMirageConn) Write(b []byte) (int, error) {
@@ -392,16 +474,16 @@ func (c *AdaptiveMirageConn) Write(b []byte) (int, error) {
 		return n, err
 	}
 	if c.state.CompareAndSwap(mirageIdle, mirageAwaiting) {
-		c.timer.Store(time.AfterFunc(c.book.silence, func() { c.settle(false) }))
+		c.timer.Store(time.AfterFunc(c.book.silence, c.overdue))
 	}
 	return n, nil
 }
 
 func (c *AdaptiveMirageConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	if c.state.Load() == mirageAwaiting {
+	if state := c.state.Load(); state == mirageAwaiting || state == mirageOverdue {
 		if n > 0 {
-			c.settle(true)
+			c.settle(mirageAnswer(b[:n]))
 		} else if err != nil {
 			c.verdictOnError(err)
 		}
@@ -418,39 +500,60 @@ func (c *AdaptiveMirageConn) Read(b []byte) (int, error) {
 func (c *AdaptiveMirageConn) verdictOnError(err error) {
 	local := c.closed.Load() || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded)
 	if local && c.sinceHello() < c.book.silence {
-		c.abandon()
+		c.settle(mirageNoVerdict)
 		return
 	}
-	c.settle(false)
+	c.settle(mirageDropped)
 }
 
 func (c *AdaptiveMirageConn) sinceHello() time.Duration {
 	return time.Duration(time.Now().UnixNano() - c.helloAt.Load())
 }
 
-func (c *AdaptiveMirageConn) settle(ok bool) {
-	if !c.state.CompareAndSwap(mirageAwaiting, mirageSettled) {
-		return
+// overdue counts the server's silence as a failure and goes on listening.
+func (c *AdaptiveMirageConn) overdue() {
+	c.verdictMu.Lock()
+	overdue := c.state.CompareAndSwap(mirageAwaiting, mirageOverdue)
+	if overdue {
+		c.verdict = mirageDropped
+		c.book.report(c.key, c.index, false)
 	}
-	if timer := c.timer.Load(); timer != nil {
-		timer.Stop()
+	c.verdictMu.Unlock()
+	if overdue && c.onOverdue != nil {
+		c.onOverdue()
 	}
-	c.book.report(c.key, c.index, ok)
 }
 
-func (c *AdaptiveMirageConn) abandon() {
-	if !c.state.CompareAndSwap(mirageAwaiting, mirageSettled) {
+// settle ends the watch over this connection with what it showed.
+func (c *AdaptiveMirageConn) settle(verdict mirageVerdict) {
+	c.verdictMu.Lock()
+	defer c.verdictMu.Unlock()
+	overdue := c.state.Load() == mirageOverdue
+	if !overdue && !c.state.CompareAndSwap(mirageAwaiting, mirageSettled) {
 		return
 	}
+	c.state.Store(mirageSettled)
 	if timer := c.timer.Load(); timer != nil {
 		timer.Stop()
+	}
+	if overdue && verdict != mirageThrough {
+		return // Its silence has been counted already.
+	}
+	c.verdict = verdict
+	switch verdict {
+	case mirageThrough:
+		c.book.report(c.key, c.index, true)
+	case mirageDropped:
+		c.book.report(c.key, c.index, false)
+	case mirageRefused:
+		c.book.refuse(c.key, c.index)
 	}
 }
 
 func (c *AdaptiveMirageConn) Close() error {
 	c.closed.Store(true)
 	if c.state.Load() == mirageAwaiting && c.sinceHello() < c.book.silence {
-		c.abandon()
+		c.settle(mirageNoVerdict)
 	}
 	return c.Conn.Close()
 }
