@@ -106,6 +106,15 @@ func (e *RealityClientConfig) SetServerName(serverName string) {
 	e.uClient.SetServerName(serverName)
 }
 
+// IsReality reports whether config makes REALITY handshakes.
+func IsReality(config Config) bool { //H
+	if ktlsConfig, isKTLS := config.(*KTLSClientConfig); isKTLS {
+		config = ktlsConfig.Config
+	}
+	_, isReality := config.(*RealityClientConfig)
+	return isReality
+}
+
 func (e *RealityClientConfig) NextProtos() []string {
 	return e.uClient.NextProtos()
 }
