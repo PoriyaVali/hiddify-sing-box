@@ -163,8 +163,11 @@ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	return nil
 }
-func (w *Endpoint) readyChecker() {
 
+// readyChecker finds out when the tunnel is up, so that the first test of this
+// node does not count the time that took. If there is no network for so long,
+// the first connection through the tunnel tells it (DialContext).
+func (w *Endpoint) readyChecker() {
 	for i := 0; i < 30; i++ {
 		select {
 		case <-w.ctx.Done():
@@ -175,18 +178,13 @@ func (w *Endpoint) readyChecker() {
 		res, err := urltest.URLTest(ctx, "https://1.1.1.1", w)
 		cancel()
 		if res > 0 && res < 20000 && err == nil {
-			// select {
-			// case <-w.ctx.Done():
-			// 	return
-			// case <-time.After(time.Second):
-			// }
 			w.ready.Store(true)
 			monitoring.Get(w.ctx).TestNow(w.Tag())
 			return
 		}
 	}
-
 }
+
 func (w *Endpoint) IsReady() bool {
 	return w.ready.Load()
 }
@@ -308,6 +306,14 @@ func (w *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 }
 
 func (w *Endpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := w.dial(ctx, network, destination)
+	if err == nil && network == N.NetworkTCP { //H: the other side has answered
+		w.ready.Store(true)
+	}
+	return conn, err
+}
+
+func (w *Endpoint) dial(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch network {
 	case N.NetworkTCP:
 		w.logger.InfoContext(ctx, "outbound connection to ", destination)

@@ -46,11 +46,10 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 	if options.PrivateKey == "" {
 		return nil, E.New("missing private key")
 	}
-	privateKeyBytes, err := base64.StdEncoding.DecodeString(options.PrivateKey)
+	privateKey, err := keyToHex(options.PrivateKey)
 	if err != nil {
 		return nil, E.Cause(err, "decode private key")
 	}
-	privateKey := hex.EncodeToString(privateKeyBytes)
 	ipcConf := "private_key=" + privateKey
 	if options.ListenPort != 0 {
 		ipcConf += "\nlisten_port=" + F.ToString(options.ListenPort)
@@ -66,17 +65,15 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		} else if rawPeer.Endpoint.IsDomain() {
 			peer.destination = rawPeer.Endpoint
 		}
-		publicKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PublicKey)
+		peer.publicKeyHex, err = keyToHex(rawPeer.PublicKey)
 		if err != nil {
 			return nil, E.Cause(err, "decode public key for peer ", peerIndex)
 		}
-		peer.publicKeyHex = hex.EncodeToString(publicKeyBytes)
 		if rawPeer.PreSharedKey != "" {
-			preSharedKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PreSharedKey)
+			peer.preSharedKeyHex, err = keyToHex(rawPeer.PreSharedKey)
 			if err != nil {
 				return nil, E.Cause(err, "decode pre shared key for peer ", peerIndex)
 			}
-			peer.preSharedKeyHex = hex.EncodeToString(preSharedKeyBytes)
 		}
 		if len(rawPeer.AllowedIPs) == 0 {
 			return nil, E.New("missing allowed ips for peer ", peerIndex)
@@ -132,6 +129,19 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		tunDevice:      tunDevice,
 		returnDevice:   &returnDeviceWrapper{Device: tunDevice},
 	}, nil
+}
+
+// keyToHex refuses here what the device would refuse only when it starts, and
+// with it all the other nodes.
+func keyToHex(key string) (string, error) {
+	content, err := base64.StdEncoding.DecodeString(key)
+	if err != nil {
+		return "", err
+	}
+	if len(content) != device.NoisePublicKeySize {
+		return "", E.New("a key has ", device.NoisePublicKeySize, " bytes, not ", len(content))
+	}
+	return hex.EncodeToString(content), nil
 }
 
 func (e *Endpoint) Start(postStart bool) error {
