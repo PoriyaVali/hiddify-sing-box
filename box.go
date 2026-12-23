@@ -453,6 +453,7 @@ func New(options Options) (*Box, error) {
 	service.MustRegisterPtr[monitoring.OutboundMonitoring](ctx, monitor)
 
 	router.AppendTracker(monitor)
+	networkManager.AppendInterfaceUpdateListener(monitor)
 
 	var ntpService *ntp.Service
 	if ntpOptions.Enabled {

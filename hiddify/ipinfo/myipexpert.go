@@ -33,9 +33,9 @@ func (p *MyIPExpertProvider) GetIPInfo(ctx context.Context, dialer N.Dialer) (*I
 		info.IP = ip
 	}
 	if countryCode, ok := data["userCountryCode"].(string); ok {
-		country := countries.ByName(countryCode)
-
-		info.CountryCode = country.Alpha2()
+		if country := countries.ByName(countryCode); country != countries.Unknown {
+			info.CountryCode = country.Alpha2()
+		}
 	}
 	if region, ok := data["userRegion"].(string); ok {
 		info.Region = region

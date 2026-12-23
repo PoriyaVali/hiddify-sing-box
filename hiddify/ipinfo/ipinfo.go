@@ -3,6 +3,7 @@ package ipinfo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"math/rand"
@@ -111,10 +112,11 @@ func (p *BaseProvider) fetchData(ctx context.Context, detour N.Dialer) (map[stri
 	if err != nil {
 		return nil, 65535, err
 	}
-	if p.UserAgent == "" {
-		p.UserAgent = C.DefaultBrowserAgent
+	userAgent := p.UserAgent // the provider is shared by lookups that run at the same time
+	if userAgent == "" {
+		userAgent = C.DefaultBrowserAgent
 	}
-	req.Header.Set("User-Agent", p.UserAgent)
+	req.Header.Set("User-Agent", userAgent)
 	start := time.Now()
 	var client http.Client
 	if detour != nil {
@@ -169,20 +171,40 @@ func (p *BaseProvider) fetchData(ctx context.Context, detour N.Dialer) (map[stri
 
 }
 
-// getCurrentIpInfo iterates over the providers to fetch and parse IP information.
+// GetIpInfo asks one provider after another, starting with a random one, until
+// one knows the address that detour goes out with, and its country.
 func GetIpInfo(logger log.Logger, ctx context.Context, detour N.Dialer) (*IpInfo, uint16, error) {
+	info, t, err := askProviders(logger, ctx, detour, providers)
+	if err != nil && ctx.Err() == nil {
+		var fallbackErr error
+		info, t, fallbackErr = askProviders(logger, ctx, detour, fallbackProviders)
+		if fallbackErr == nil {
+			return info, t, nil
+		}
+	}
+	if err != nil {
+		return nil, 65535, fmt.Errorf("unable to retrieve IP info: %w", err)
+	}
+	return info, t, nil
+}
+
+func askProviders(logger log.Logger, ctx context.Context, detour N.Dialer, providers []Provider) (*IpInfo, uint16, error) {
 	var lastErr error
 	startIndex := rand.Intn(len(providers))
-	for i := 0; i < len(providers); i++ {
-		select {
-		case <-ctx.Done():
+	for i := range providers {
+		if ctx.Err() != nil {
 			return nil, 65535, ctx.Err()
-		default:
 		}
 		provider := providers[(i+startIndex)%len(providers)]
 		testCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 		ipInfo, t, err := provider.GetIPInfo(testCtx, detour)
 		cancel()
+		if err == nil && ipInfo.CountryCode == "" {
+			// "Too many requests" comes with status 200 from some of them. It
+			// used to count as an answer, and a node is looked up only once: its
+			// row stayed without a flag for the rest of the session.
+			err = errors.New("the answer names no country")
+		}
 		if err != nil {
 			logger.Warn("Failed try ", i, " to get IP info: ", provider.GetName(), " ", err)
 			lastErr = err
@@ -190,24 +212,7 @@ func GetIpInfo(logger log.Logger, ctx context.Context, detour N.Dialer) (*IpInfo
 		}
 		return ipInfo, t, nil
 	}
-	startIndex = rand.Intn(len(fallbackProviders))
-	for i := 0; i < len(fallbackProviders); i++ {
-		select {
-		case <-ctx.Done():
-			return nil, 65535, ctx.Err()
-		default:
-		}
-		provider := fallbackProviders[(i+startIndex)%len(fallbackProviders)]
-		testCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
-		ipInfo, t, err := provider.GetIPInfo(testCtx, detour)
-		cancel()
-		if err != nil {
-			logger.Warn("Failed try ", i, " to get IP info: ", provider.GetName(), " ", err)
-			continue
-		}
-		return ipInfo, t, nil
-	}
-	return nil, 65535, fmt.Errorf("unable to retrieve IP info: %v", lastErr)
+	return nil, 65535, lastErr
 }
 
 // func init() {

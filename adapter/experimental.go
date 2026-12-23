@@ -22,6 +22,11 @@ type URLTestHistory struct {
 	// transfer check's upload and download (common/transfercheck). Groups rank
 	// it behind every node that did, and still ahead of dead ones.
 	TransferFailed bool `json:"transfer_failed,omitempty"`
+	// Suspect: a connection just failed on the node while another node opened
+	// it, and the test that decides is still running.
+	Suspect bool `json:"-"`
+	// Failures is how many tests in a row the node has failed.
+	Failures int `json:"-"`
 }
 
 // URLTestHistoryStorage is the hiddify view of urltest.HistoryStorage. //H

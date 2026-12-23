@@ -67,6 +67,7 @@ type NetworkManager struct {
 	resetRunAccess          sync.Mutex
 	powerUpdateAccess       sync.Mutex
 	powerUpdateCancel       context.CancelFunc
+	updateListeners         []adapter.InterfaceUpdateListener //H
 }
 
 func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options option.RouteOptions, dnsOptions option.DNSOptions) (*NetworkManager, error) {
@@ -497,6 +498,16 @@ func (r *NetworkManager) ResetNetwork(ctx context.Context) {
 	}
 
 	r.router.ResetNetwork()
+
+	for _, listener := range r.updateListeners { //H
+		listener.InterfaceUpdated(ctx)
+	}
+}
+
+// AppendInterfaceUpdateListener adds a listener that is neither an endpoint, an
+// inbound nor an outbound: the outbound monitor. Call it before Start. //H
+func (r *NetworkManager) AppendInterfaceUpdateListener(listener adapter.InterfaceUpdateListener) {
+	r.updateListeners = append(r.updateListeners, listener)
 }
 
 func (r *NetworkManager) FlushSystemDNSCache() {

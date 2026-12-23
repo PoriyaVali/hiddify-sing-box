@@ -1,86 +1,72 @@
 package balancer
 
 import (
-	"math"
-	"sync"
+	"hash/fnv"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
-	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/contrab/maphash"
 )
 
+// ConsistentHashing sends a destination to the same node every time, also after
+// a restart. Each node of the pool gets a number for the destination and the
+// highest one wins (rendezvous hashing), so when a node leaves, only its own
+// destinations move, and when it returns they come back.
 type ConsistentHashing struct {
-	outbounds            map[string][]adapter.Outbound
-	delays               map[string]uint16
-	hash                 maphash.Hasher[string]
-	maxRetry             int
-	maxAcceptableDelay   map[string]uint16
-	mu                   sync.Mutex
-	delayAcceptableRatio float64
+	base
 }
 
 func NewConsistentHashing(outbounds []adapter.Outbound, options option.BalancerOutboundOptions) *ConsistentHashing {
-	cOutbounds := convertOutbounds(outbounds)
-
-	return &ConsistentHashing{
-		outbounds:            cOutbounds,
-		hash:                 maphash.NewHasher[string](),
-		maxRetry:             options.MaxRetry,
-		delayAcceptableRatio: options.DelayAcceptableRatio,
-	}
+	return &ConsistentHashing{newBase(outbounds, options)}
 }
 
 var _ Strategy = (*ConsistentHashing)(nil)
 
-func (s *ConsistentHashing) Now() string {
-	return ""
-}
-func (s *ConsistentHashing) UpdateOutboundsInfo(history map[string]*adapter.URLTestHistory) bool {
-	_, minDelay := getMinDelay(s.outbounds, history)
-	delayMap := getDelayMap(history)
-	res := map[string]uint16{}
-	for net, d := range minDelay {
-		acceptableDelay := uint16(math.Max(100, float64(d)) * s.delayAcceptableRatio)
-		res[net] = acceptableDelay
-	}
+func (s *ConsistentHashing) Select(metadata adapter.InboundContext, network string, touch bool) adapter.Outbound {
 	s.mu.Lock()
-	s.delays = delayMap
-	s.maxAcceptableDelay = res
-	s.mu.Unlock()
-	return true
-}
-func (g *ConsistentHashing) Select(metadata adapter.InboundContext, net string, touch bool) adapter.Outbound {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if net != N.NetworkTCP && net != N.NetworkUDP {
-		net = N.NetworkTCP
+	defer s.mu.Unlock()
+	network = poolNetwork(network)
+	if s.pool.blind(network) {
+		return s.pool.next(network, touch)
 	}
-	key := g.hash.Hash(getKey(&metadata))
-	buckets := int32(len(g.outbounds[net]))
-	for i := 0; i < g.maxRetry; i, key = i+1, key+1 {
-		idx := jumpHash(key, buckets)
-		proxy := g.outbounds[net][idx]
-		if g.Alive(proxy, net) {
-			return proxy
-		}
-	}
-
-	// when availability is poor, traverse the entire list to get the available nodes
-	for _, proxy := range g.outbounds[net] {
-		if g.Alive(proxy, net) {
-			return proxy
-		}
-	}
-	idx := jumpHash(key, buckets)
-	return g.outbounds[net][idx]
-
+	return highest(getKey(&metadata), s.pool.usable[network], "")
 }
 
-func (s *ConsistentHashing) Alive(proxy adapter.Outbound, net string) bool {
-	if delay, ok := s.delays[proxy.Tag()]; ok {
-		return delay <= s.maxAcceptableDelay[net]
+// Other is where the destination goes once the failed node has left the pool.
+func (s *ConsistentHashing) Other(metadata adapter.InboundContext, network string, failed string) adapter.Outbound {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	network = poolNetwork(network)
+	if !s.pool.blind(network) {
+		if node := highest(getKey(&metadata), s.pool.usable[network], failed); node != nil {
+			return node
+		}
 	}
-	return false
+	return s.pool.other(network, failed)
+}
 
+func highest(key string, nodes []adapter.Outbound, except string) (node adapter.Outbound) {
+	var most uint64
+	for _, candidate := range nodes {
+		if candidate.Tag() == except {
+			continue
+		}
+		hash := fnv.New64a()
+		hash.Write([]byte(key))
+		hash.Write([]byte{0})
+		hash.Write([]byte(candidate.Tag()))
+		if weight := mix(hash.Sum64()); node == nil || weight > most {
+			node, most = candidate, weight
+		}
+	}
+	return node
+}
+
+// mix spreads FNV's result: tags that differ in their last letter only would
+// otherwise win in the same order for every destination.
+func mix(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ x>>31
 }
