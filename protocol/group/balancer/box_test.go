@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/common/monitoring"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/group/balancer"
 	"github.com/sagernet/sing/common/json"
 
 	"github.com/stretchr/testify/require"
@@ -93,4 +94,49 @@ func TestABoxTestsItsNodesAgainOnAnotherNetwork(t *testing.T) {
 	instance.Network().ResetNetwork(context.Background())
 	require.Eventually(t, tested(2), 10*time.Second, 10*time.Millisecond, "nodes keep the results of the network before")
 	require.NotNil(t, monitoring.Get(ctx))
+}
+
+// create makes a box of the outbounds and endpoints, without starting it.
+func create(content string) (*box.Box, error) {
+	ctx := include.Context(context.Background())
+	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(content))
+	if err != nil {
+		return nil, err
+	}
+	options.Log = &option.LogOptions{Disabled: true}
+	return box.New(box.Options{Context: ctx, Options: options})
+}
+
+func TestStrategyIsRoundRobinIfNoneIsGiven(t *testing.T) {
+	t.Parallel()
+	instance, err := create(`{"outbounds":[{"type":"balancer","tag":"group","outbounds":["a","b"]},{"type":"direct","tag":"a"},{"type":"direct","tag":"b"}]}`)
+	require.NoError(t, err)
+	defer instance.Close()
+	group, _ := instance.Outbound().Outbound("group")
+	require.Equal(t, balancer.StrategyRoundRobin, group.(*balancer.Balancer).Strategy())
+}
+
+// An outbound that cannot be created is replaced by a placeholder, unless there
+// is nothing else to use. A WireGuard endpoint is something else.
+func TestUselessOutboundsNextToAnEndpoint(t *testing.T) {
+	t.Parallel()
+	const useless = `{"type":"shadowsocks","tag":"x","server":"127.0.0.1","server_port":1,"method":"rot13","password":"p"}`
+	_, err := create(`{"outbounds":[` + useless + `]}`)
+	require.ErrorContains(t, err, "rot13")
+	instance, err := create(`{"outbounds":[` + useless + `],"endpoints":[{"type":"wireguard","tag":"wg","address":["10.0.0.2/32"],"private_key":"cPXCrPOdoZiZqXZ/3pSCBQ7pHHk7tEEKQPSMbdcEMHs=","peers":[{"address":"127.0.0.1","port":1,"public_key":"kRSbVNEBTmyQnDuFKsGWh1LBIJBoOmMmiaGDSbeJvBw=","allowed_ips":["0.0.0.0/0"]}]}]}`)
+	require.NoError(t, err)
+	defer instance.Close()
+	placeholder, _ := instance.Outbound().Outbound("x")
+	require.Contains(t, placeholder.DisplayType(), "rot13")
+}
+
+// A profile can ask for the placeholder itself. The list of nodes asked for its
+// reason, and that ended the app.
+func TestPlaceholderWithoutAReason(t *testing.T) {
+	t.Parallel()
+	instance, err := create(`{"outbounds":[{"type":"hinvalid","tag":"x"}]}`)
+	require.NoError(t, err)
+	defer instance.Close()
+	placeholder, _ := instance.Outbound().Outbound("x")
+	require.NotEmpty(t, placeholder.DisplayType())
 }

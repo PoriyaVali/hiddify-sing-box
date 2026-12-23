@@ -58,6 +58,9 @@ type Balancer struct {
 }
 
 func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.BalancerOutboundOptions) (adapter.Outbound, error) {
+	if options.Strategy == "" {
+		options.Strategy = StrategyRoundRobin
+	}
 	outbound := &Balancer{
 		Adapter:                      outbound.NewAdapter(C.TypeBalancer, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
 		ctx:                          ctx,
