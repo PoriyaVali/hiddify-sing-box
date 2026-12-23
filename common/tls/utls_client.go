@@ -93,9 +93,16 @@ func (c *UTLSClientConfig) STDConfig() (*STDConfig, error) {
 	return nil, E.New("unsupported usage for uTLS")
 }
 
+func (c *UTLSClientConfig) adaptiveMirage(conn net.Conn) *tf.AdaptiveMirageConn { //H
+	if !c.mirage || !c.mirageAuto {
+		return nil
+	}
+	return tf.NewAdaptiveMirageConn(conn, tf.MirageAutoBook(c.mirageOffset, c.mirageRecords, c.mirageCoalesce), c.serverName)
+}
+
 func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
-	if c.mirage && c.mirageAuto { //H
-		conn = tf.NewAdaptiveMirageConn(conn, tf.MirageAutoBook(c.mirageOffset, c.mirageRecords, c.mirageCoalesce), c.serverName)
+	if mirageConn := adaptiveMirageConn(c, conn); mirageConn != nil { //H
+		conn = mirageConn
 	} else if c.mirage { //H
 		conn = tf.NewMirageConn(conn, c.mirageOffset, c.mirageRecords, c.mirageCoalesce)
 	} else if c.fragment || c.recordFragment {

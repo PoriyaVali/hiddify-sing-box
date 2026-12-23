@@ -130,13 +130,16 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 		}
 	}
 	if s.lastUpdated.IsZero() && !loadedFromInitialPath {
-		// H: bound the blocking first download so a dead network cannot stall
-		// the whole core start.
-		fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		// H: a list that cannot be had right now must neither keep the core
+		// from starting nor hold it up for long. Its rules match nothing until
+		// the updater has downloaded it.
+		fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err = s.fetch(fetchCtx, true)
 		cancel()
-		if err != nil {
+		if ctx.Err() != nil {
 			return E.Cause(err, "initial rule-set: ", s.tag)
+		} else if err != nil {
+			s.logger.Error(E.Cause(err, "download rule-set ", s.tag, ", starting without it"))
 		}
 	}
 	return nil
@@ -223,13 +226,29 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	return nil
 }
 
-func (s *RemoteRuleSet) updateOnce() {
-	err := s.fetch(s.ctx, false)
+func (s *RemoteRuleSet) updateOnce() bool {
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute) //H: the other lists wait for this one
+	defer cancel()
+	err := s.fetch(ctx, false)
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
-	} else {
-		s.Cleanup()
+		return false
 	}
+	s.Cleanup()
+	return true
+}
+
+// retryDelay is how long to wait after failures downloads that failed in a row:
+// not long while there is no list at all, longer when an old one is in use. //H
+func (s *RemoteRuleSet) retryDelay(failures int) time.Duration {
+	delay := 5 * time.Second
+	if !s.lastUpdated.IsZero() {
+		delay = 10 * time.Minute
+	}
+	for ; failures > 1 && delay < time.Hour; failures-- {
+		delay *= 2
+	}
+	return min(delay, time.Hour, s.updateInterval)
 }
 
 func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {

@@ -143,7 +143,6 @@ func (s *Selector) References() ([]string, []string) {
 
 func (s *Selector) SelectOutbound(tag string) bool {
 	defer s.pingSelected() //H
-	defer s.pingSelected()
 	detour, loaded := s.outbounds[tag]
 	if !loaded {
 		return false

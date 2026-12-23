@@ -1,100 +1,80 @@
 package balancer
 
 import (
-	"math"
-	"sync"
+	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
-	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/contrab/freelru"
 	"github.com/sagernet/sing/contrab/maphash"
 )
 
-type StickySession struct {
-	outbounds          map[string][]adapter.Outbound
-	hash               maphash.Hasher[string]
-	maxRetry           int
-	delays             map[string]uint16
-	maxAcceptableDelay map[string]uint16
+// defaultStickyTTL is how long a session is remembered after its last
+// connection, as in mihomo.
+const defaultStickyTTL = 10 * time.Minute
 
-	mu                   sync.Mutex
-	delayAcceptableRatio float64
-	lruCache             *freelru.Cache[uint64, int]
+// StickySession keeps the connections from one source to one destination on the
+// node that the first of them got, as long as that node works.
+type StickySession struct {
+	base
+	hash     maphash.Hasher[string]
+	sessions *freelru.Cache[uint64, string] // to the node's tag
 }
 
 func NewStickySession(outbounds []adapter.Outbound, options option.BalancerOutboundOptions) *StickySession {
-	lruCache := common.Must1(freelru.New[uint64, int](1000, maphash.NewHasher[uint64]().Hash32, true))
-	lruCache.SetLifetime(options.TTL.Build())
-	cOutbounds := convertOutbounds(outbounds)
+	sessions := common.Must1(freelru.New[uint64, string](1000, maphash.NewHasher[uint64]().Hash32, false))
+	ttl := options.TTL.Build()
+	if ttl <= 0 {
+		ttl = defaultStickyTTL
+	}
+	sessions.SetLifetime(ttl)
 	return &StickySession{
-		outbounds:            cOutbounds,
-		lruCache:             lruCache,
-		hash:                 maphash.NewHasher[string](),
-		maxRetry:             options.MaxRetry,
-		delayAcceptableRatio: options.DelayAcceptableRatio,
+		base:     newBase(outbounds, options),
+		hash:     maphash.NewHasher[string](),
+		sessions: sessions,
 	}
 }
 
 var _ Strategy = (*StickySession)(nil)
 
-func (s *StickySession) Select(metadata adapter.InboundContext, net string, touch bool) adapter.Outbound {
+func (s *StickySession) Select(metadata adapter.InboundContext, network string, touch bool) adapter.Outbound {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if net != N.NetworkTCP && net != N.NetworkUDP {
-		net = N.NetworkTCP
+	network = poolNetwork(network)
+	if s.pool.blind(network) {
+		return s.pool.next(network, touch)
 	}
 	key := s.hash.Hash(getKeyWithSrcAndDst(&metadata))
-	length := len(s.outbounds[net])
-	idx, has := s.lruCache.Get(key)
-	if !has || idx >= length {
-		idx = int(jumpHash(key+uint64(time.Now().UnixNano()), int32(length)))
-	}
-
-	nowIdx := idx
-	for i := 1; i < s.maxRetry; i++ {
-		proxy := s.outbounds[net][nowIdx]
-		if s.Alive(proxy, net) {
-			if !has || nowIdx != idx {
-				s.lruCache.Add(key, nowIdx)
-			}
-
-			return proxy
-		} else {
-			nowIdx = int(jumpHash(key+uint64(time.Now().UnixNano()), int32(length)))
+	if tag, loaded := s.sessions.Get(key); loaded {
+		nodes := s.pool.nodes[network]
+		index := slices.IndexFunc(nodes, func(node adapter.Outbound) bool { return node.Tag() == tag })
+		if index != -1 && s.keeps(network, nodes[index]) {
+			s.sessions.Add(key, tag) // its lifetime starts over
+			return nodes[index]
 		}
 	}
-
-	s.lruCache.Add(key, nowIdx)
-	return s.outbounds[net][nowIdx]
-
+	usable := s.pool.usable[network]
+	node := usable[rand.IntN(len(usable))]
+	s.sessions.Add(key, node.Tag())
+	return node
 }
 
-func (s *StickySession) Now() string {
-	return ""
+// keeps reports whether a node may keep its sessions: a slower one does, one
+// that does not work gives them up as soon as there is one that does.
+func (s *StickySession) keeps(network string, node adapter.Outbound) bool {
+	current, best := s.pool.score(node), s.pool.score(s.pool.sorted[network][0])
+	return current < classSuspect || current.class() == best.class()
 }
-func (s *StickySession) UpdateOutboundsInfo(history map[string]*adapter.URLTestHistory) bool {
-	_, minDelay := getMinDelay(s.outbounds, history)
-	delayMap := getDelayMap(history)
-	res := map[string]uint16{}
-	for net, d := range minDelay {
-		acceptableDelay := uint16(math.Max(100, float64(d)) * s.delayAcceptableRatio)
-		res[net] = acceptableDelay
-	}
+
+var _ sessionStrategy = (*StickySession)(nil)
+
+// moved puts the session on the node that opened its connection after the first
+// one failed, so that its next connection does not try the failed one again.
+func (s *StickySession) moved(metadata adapter.InboundContext, node adapter.Outbound) {
 	s.mu.Lock()
-	s.delays = delayMap
-	s.maxAcceptableDelay = res
-	s.mu.Unlock()
-	return true
-}
-
-func (s *StickySession) Alive(proxy adapter.Outbound, net string) bool {
-	if delay, ok := s.delays[proxy.Tag()]; ok {
-		return delay <= s.maxAcceptableDelay[net]
-	}
-	return false
-
+	defer s.mu.Unlock()
+	s.sessions.Add(s.hash.Hash(getKeyWithSrcAndDst(&metadata)), node.Tag())
 }

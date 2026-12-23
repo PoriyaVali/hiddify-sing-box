@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/v2rayhttp"
+	"github.com/sagernet/sing/common"
 )
 
 type XmuxConn interface {
@@ -30,6 +33,7 @@ type XmuxManager struct {
 	connections int32
 	newConnFunc func() XmuxConn
 	xmuxClients []*XmuxClient
+	retired     []*XmuxClient // not for another connection, but maybe still carrying some
 	mtx         sync.Mutex
 }
 
@@ -62,16 +66,46 @@ func (m *XmuxManager) newXmuxClient() *XmuxClient {
 	return xmuxClient
 }
 
+// Reset closes the connections. New ones are made when they are needed.
+func (m *XmuxManager) Reset() {
+	m.mtx.Lock()
+	xmuxClients := slices.Concat(m.xmuxClients, m.retired)
+	m.xmuxClients, m.retired = nil, nil
+	m.mtx.Unlock()
+	for _, xmuxClient := range xmuxClients {
+		common.Close(xmuxClient.XmuxConn)
+	}
+}
+
+// CloseIdleConnections closes the connections that carry nothing.
+func (m *XmuxManager) CloseIdleConnections() {
+	m.mtx.Lock()
+	xmuxClients := slices.Concat(m.xmuxClients, m.retired)
+	m.mtx.Unlock()
+	for _, xmuxClient := range xmuxClients {
+		if xmuxClient.OpenUsage.Load() > 0 {
+			continue
+		}
+		if connectionPool, isConnectionPool := xmuxClient.XmuxConn.(v2rayhttp.ConnectionPool); isConnectionPool {
+			connectionPool.CloseIdleConnections()
+		}
+	}
+}
+
 func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
+	m.retired = slices.DeleteFunc(m.retired, func(it *XmuxClient) bool {
+		return it.OpenUsage.Load() == 0
+	})
 	for i := 0; i < len(m.xmuxClients); {
 		xmuxClient := m.xmuxClients[i]
 		if xmuxClient.XmuxConn.IsClosed() ||
 			xmuxClient.leftUsage == 0 ||
 			xmuxClient.LeftRequests.Load() <= 0 ||
 			(xmuxClient.UnreusableAt != time.Time{} && time.Now().After(xmuxClient.UnreusableAt)) {
-			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
+			m.xmuxClients = slices.Delete(m.xmuxClients, i, i+1)
+			m.retired = append(m.retired, xmuxClient)
 		} else {
 			i++
 		}

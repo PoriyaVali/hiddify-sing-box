@@ -31,11 +31,15 @@ func (w uploadWriter) Write(b []byte) (int, error) {
 
 	var writed int
 	for _, buff := range buffer.MultiBuffer {
+		// Once it is in the pipe the buffer belongs to the reader, which may
+		// have sent and recycled it by the time WriteMultiBuffer returns: its
+		// length was then zero, a short write to the caller.
+		length := int(buff.Len())
 		err := w.WriteMultiBuffer(buf.MultiBuffer{buff})
 		if err != nil {
 			return writed, err
 		}
-		writed += int(buff.Len())
+		writed += length
 	}
 	return writed, nil
 }

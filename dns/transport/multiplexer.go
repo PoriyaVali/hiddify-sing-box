@@ -44,6 +44,7 @@ type queryMultiplexerOptions struct {
 	retryReadError bool
 	probeReuse     bool
 	tcpKeepalive   bool
+	resendAfter    time.Duration //H: 0 on a stream, which does that itself
 }
 
 type queryMultiplexer struct {
@@ -134,6 +135,7 @@ type pendingQuery struct {
 	stopContext func() bool
 	stopConn    func() bool
 	retryCtx    context.Context
+	resend      *time.Timer
 }
 
 func newQueryMultiplexer(options queryMultiplexerOptions) *queryMultiplexer {
@@ -450,6 +452,9 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 		conn.writeAccess.Unlock()
 		if writeErr == nil {
 			conn.refreshDeadline()
+			if m.options.resendAfter > 0 {
+				m.resendLater(queryId, message, m.options.resendAfter)
+			}
 			return
 		}
 		pending := m.take(queryId)
@@ -467,6 +472,38 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 		callback(nil, E.Cause(writeErr, "write request"))
 		return
 	}
+}
+
+// resendLater sends a query again, and again after twice the time, for as long
+// as there is no answer. A lost packet cost ten seconds, the timeout of the
+// query: nobody else sends another one, because whoever asks the same question
+// in the meantime waits for this query (dns.Client). //H
+func (m *queryMultiplexer) resendLater(queryId uint16, message *mDNS.Msg, delay time.Duration) {
+	m.queryAccess.Lock()
+	defer m.queryAccess.Unlock()
+	pending := m.queries[queryId]
+	if pending == nil || pending.message != message {
+		return
+	}
+	pending.resend = time.AfterFunc(delay, func() {
+		m.queryAccess.Lock()
+		if m.queries[queryId] != pending {
+			m.queryAccess.Unlock()
+			return
+		}
+		message := message.Copy() // it is only ours until there is an answer
+		m.queryAccess.Unlock()
+
+		conn := pending.conn
+		conn.writeAccess.Lock()
+		conn.SetWriteDeadline(time.Now().Add(delay))
+		err := m.writePooled(conn, message, queryId)
+		conn.SetWriteDeadline(time.Time{})
+		conn.writeAccess.Unlock()
+		if err == nil {
+			m.resendLater(queryId, pending.message, 2*delay)
+		}
+	})
 }
 
 func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error) {
@@ -539,6 +576,9 @@ func (m *queryMultiplexer) take(queryId uint16) *pendingQuery {
 	}
 	delete(m.queries, queryId)
 	pending.conn.inFlight.Add(-1)
+	if pending.resend != nil {
+		pending.resend.Stop()
+	}
 	m.queryAccess.Unlock()
 	pending.stopContext()
 	pending.stopConn()

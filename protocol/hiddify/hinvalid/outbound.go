@@ -46,5 +46,9 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (h *Outbound) DisplayType() string {
-	return C.ProxyDisplayName(h.Tag()) + " " + h.InvalidOptions.Err.Error()
+	name := C.ProxyDisplayName(h.Tag())
+	if h.InvalidOptions.Err == nil { // a profile can ask for this type itself
+		return name
+	}
+	return name + " " + h.InvalidOptions.Err.Error()
 }

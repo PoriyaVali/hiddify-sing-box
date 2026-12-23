@@ -388,7 +388,7 @@ func New(options Options) (*Box, error) {
 		invalidOutbound = nil
 		break
 	}
-	if invalidOutbound != nil && invalidOutbound.InvalidOptions.Err != nil {
+	if invalidOutbound != nil && invalidOutbound.InvalidOptions.Err != nil && len(options.Endpoints) == 0 {
 		return nil, E.Cause(invalidOutbound.InvalidOptions.Err)
 	}
 
@@ -453,6 +453,7 @@ func New(options Options) (*Box, error) {
 	service.MustRegisterPtr[monitoring.OutboundMonitoring](ctx, monitor)
 
 	router.AppendTracker(monitor)
+	networkManager.AppendInterfaceUpdateListener(monitor)
 
 	var ntpService *ntp.Service
 	if ntpOptions.Enabled {

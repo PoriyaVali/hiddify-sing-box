@@ -6,8 +6,6 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -27,13 +25,19 @@ func RegisterWARPEndpoint(registry *endpoint.Registry) {
 	endpoint.Register[option.WireGuardWARPEndpointOptions](registry, C.TypeWARP, NewWARPEndpoint)
 }
 
+// WARPEndpoint is a WireGuard endpoint that registers itself at Cloudflare. It
+// does so in the background, because the way there can be long: through a proxy,
+// or over a network that is not there yet.
 type WARPEndpoint struct {
 	endpoint.Adapter
-	endpoint     adapter.Endpoint
-	startHandler func()
-	scope        *adapter.Scope //H: owns the inner endpoint once it is built
+	ctx     context.Context
+	router  adapter.Router
+	logger  log.ContextLogger
+	options option.WireGuardWARPEndpointOptions
+	scope   *adapter.Scope //H: owns the inner endpoint once it is built
 
-	mtx sync.Mutex
+	created  chan struct{} // closed once there is an endpoint, or there will be none
+	endpoint adapter.Endpoint
 }
 
 func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WireGuardWARPEndpointOptions) (adapter.Endpoint, error) {
@@ -44,111 +48,154 @@ func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.Cont
 	if options.Profile.Detour != "" {
 		dependencies = append(dependencies, options.Profile.Detour)
 	}
-	warpEndpoint := &WARPEndpoint{
+	return &WARPEndpoint{
 		Adapter: endpoint.NewAdapter(C.TypeWARP, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
+		ctx:     ctx,
+		router:  router,
+		logger:  logger,
+		options: options,
 		scope:   adapter.NewScope(ctx, logger),
-	}
-	uniqueId := options.UniqueIdentifier
-	if uniqueId == "" {
-		uniqueId = tag
-	}
-	warpEndpoint.mtx.Lock()
-	warpEndpoint.startHandler = func() {
-		defer warpEndpoint.mtx.Unlock()
-		cacheFile := service.FromContext[adapter.CacheFile](ctx)
-		var config *C.WARPConfig
+		created: make(chan struct{}),
+	}, nil
+}
+
+// create registers, if it has not done so in an earlier session, and starts the
+// WireGuard endpoint with what it was given.
+func (w *WARPEndpoint) create() {
+	defer close(w.created)
+	var config *C.WARPConfig
+	for delay := 2 * time.Second; ; delay = min(2*delay, 5*time.Minute) {
 		var err error
-		if !options.Profile.Recreate && cacheFile != nil && cacheFile.StoreWARPConfig() {
-			savedProfile := cacheFile.LoadBinary(uniqueId)
-			if savedProfile != nil {
-				if err = json.Unmarshal(savedProfile.Content, &config); err != nil {
-					logger.ErrorContext(ctx, err)
-					return
-				}
-			}
+		if config, err = w.config(); err == nil {
+			break
 		}
-		if config == nil && options.WARPConfig != nil {
-			config = options.WARPConfig
-		}
-		if config == nil || config.PrivateKey == "" {
-			profile, err := GetWarpProfile(ctx, &options.Profile)
-			if err != nil {
-				logger.ErrorContext(ctx, err)
-				return
-			}
-			config = &profile.Config
-
-			if cacheFile != nil && cacheFile.StoreWARPConfig() {
-				content, err := json.Marshal(config)
-				if err != nil {
-					logger.ErrorContext(ctx, err)
-					return
-				}
-				cacheFile.SaveBinary(uniqueId, &adapter.SavedBinary{
-					LastUpdated: time.Now(),
-					Content:     content,
-					LastEtag:    "",
-				})
-			}
-		}
-		peer := config.Peers[0]
-		hostParts := strings.Split(peer.Endpoint.Host, ":")
-		peerAddr := hostParts[0]
-		perrPort := uint16(peer.Endpoint.Ports[rand.Intn(len(peer.Endpoint.Ports))])
-		if options.ServerOptions.Server != "" {
-			peerAddr = options.ServerOptions.Server
-		}
-		if options.ServerOptions.ServerPort != 0 {
-			perrPort = options.ServerOptions.ServerPort
-		}
-		warpEndpoint.endpoint, err = NewEndpoint(
-			ctx,
-			router,
-			logger,
-			tag,
-			option.WireGuardEndpointOptions{
-				System:                     options.System,
-				Name:                       options.Name,
-				ListenPort:                 options.ListenPort,
-				UDPTimeout:                 options.UDPTimeout,
-				Workers:                    options.Workers,
-				PreallocatedBuffersPerPool: options.PreallocatedBuffersPerPool,
-				DisablePauses:              options.DisablePauses,
-				Noise:                      options.Noise,
-				DialerOptions:              options.DialerOptions,
-
-				Address: badoption.Listable[netip.Prefix]{
-					netip.MustParsePrefix(config.Interface.Addresses.V4 + "/32"),
-					netip.MustParsePrefix(config.Interface.Addresses.V6 + "/128"),
-				},
-				PrivateKey: config.PrivateKey,
-				Peers: []option.WireGuardPeer{
-					{
-						Address:   peerAddr,
-						Port:      perrPort,
-						PublicKey: peer.PublicKey,
-						AllowedIPs: badoption.Listable[netip.Prefix]{
-							netip.MustParsePrefix("0.0.0.0/0"),
-							netip.MustParsePrefix("::/0"),
-						},
-					},
-				},
-				MTU: options.MTU,
-			},
-		)
-		if err != nil {
-			logger.ErrorContext(ctx, err)
+		if w.scope.Context().Err() != nil {
 			return
 		}
-		for _, stage := range []adapter.StartStage{adapter.StartStateInitialize, adapter.StartStateStart, adapter.StartStatePostStart} {
-			if err = warpEndpoint.scope.Start("endpoint/warp-inner["+tag+"]", warpEndpoint.endpoint, stage); err != nil {
-				logger.ErrorContext(ctx, err)
-				return
-			}
+		w.logger.ErrorContext(w.ctx, "register at WARP: ", err, ", trying again in ", delay)
+		select {
+		case <-w.scope.Context().Done():
+			return
+		case <-time.After(delay):
 		}
 	}
-	return warpEndpoint, nil
+	options, err := w.wireGuardOptions(config)
+	if err != nil {
+		w.logger.ErrorContext(w.ctx, err)
+		return
+	}
+	inner, err := NewEndpoint(w.ctx, w.router, w.logger, w.Tag(), options)
+	if err != nil {
+		w.logger.ErrorContext(w.ctx, err)
+		return
+	}
+	for _, stage := range []adapter.StartStage{adapter.StartStateInitialize, adapter.StartStateStart, adapter.StartStatePostStart} {
+		if err = w.scope.Start("endpoint/warp-inner["+w.Tag()+"]", inner, stage); err != nil {
+			w.logger.ErrorContext(w.ctx, err)
+			return
+		}
+	}
+	w.endpoint = inner
 }
+
+// config is the saved registration, the one in the options, or a new one.
+func (w *WARPEndpoint) config() (*C.WARPConfig, error) {
+	uniqueId := w.options.UniqueIdentifier
+	if uniqueId == "" {
+		uniqueId = w.Tag()
+	}
+	cacheFile := service.FromContext[adapter.CacheFile](w.ctx)
+	if cacheFile != nil && !cacheFile.StoreWARPConfig() {
+		cacheFile = nil
+	}
+	if !w.options.Profile.Recreate && cacheFile != nil {
+		if savedProfile := cacheFile.LoadBinary(uniqueId); savedProfile != nil {
+			saved := new(C.WARPConfig)
+			err := json.Unmarshal(savedProfile.Content, saved)
+			if err == nil {
+				_, err = w.wireGuardOptions(saved)
+			}
+			if err == nil {
+				return saved, nil
+			}
+			w.logger.ErrorContext(w.ctx, "the saved WARP registration cannot be used: ", err)
+		}
+	}
+	if w.options.WARPConfig != nil && w.options.WARPConfig.PrivateKey != "" {
+		return w.options.WARPConfig, nil
+	}
+	profile, err := GetWarpProfile(w.scope.Context(), &w.options.Profile)
+	if err != nil {
+		return nil, err
+	}
+	if cacheFile != nil {
+		content, err := json.Marshal(profile.Config)
+		if err != nil {
+			return nil, err
+		}
+		cacheFile.SaveBinary(uniqueId, &adapter.SavedBinary{
+			LastUpdated: time.Now(),
+			Content:     content,
+		})
+	}
+	return &profile.Config, nil
+}
+
+// wireGuardOptions checks what it uses: a registration can come from a profile.
+func (w *WARPEndpoint) wireGuardOptions(config *C.WARPConfig) (option.WireGuardEndpointOptions, error) {
+	options := option.WireGuardEndpointOptions{
+		System:                     w.options.System,
+		Name:                       w.options.Name,
+		ListenPort:                 w.options.ListenPort,
+		UDPTimeout:                 w.options.UDPTimeout,
+		Workers:                    w.options.Workers,
+		PreallocatedBuffersPerPool: w.options.PreallocatedBuffersPerPool,
+		DisablePauses:              w.options.DisablePauses,
+		Noise:                      w.options.Noise,
+		DialerOptions:              w.options.DialerOptions,
+		PrivateKey:                 config.PrivateKey,
+		MTU:                        w.options.MTU,
+	}
+	for _, address := range []string{config.Interface.Addresses.V4, config.Interface.Addresses.V6} {
+		if address == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(address)
+		if err != nil {
+			return options, E.Cause(err, "WARP address")
+		}
+		options.Address = append(options.Address, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	if config.PrivateKey == "" || len(options.Address) == 0 || len(config.Peers) == 0 {
+		return options, E.New("a WARP registration needs a private key, an address and a peer")
+	}
+	peer := config.Peers[0]
+	server, _, err := net.SplitHostPort(peer.Endpoint.Host)
+	if err != nil {
+		server = peer.Endpoint.Host
+	}
+	port := uint16(2408) // WARP's own
+	if ports := peer.Endpoint.Ports; len(ports) > 0 {
+		port = uint16(ports[rand.Intn(len(ports))])
+	}
+	if w.options.ServerOptions.Server != "" {
+		server = w.options.ServerOptions.Server
+	}
+	if w.options.ServerOptions.ServerPort != 0 {
+		port = w.options.ServerOptions.ServerPort
+	}
+	options.Peers = []option.WireGuardPeer{{
+		Address:   server,
+		Port:      port,
+		PublicKey: peer.PublicKey,
+		AllowedIPs: badoption.Listable[netip.Prefix]{
+			netip.MustParsePrefix("0.0.0.0/0"),
+			netip.MustParsePrefix("::/0"),
+		},
+	}}
+	return options, nil
+}
+
 func GetWarpProfile(ctx context.Context, profile *option.WARPProfile) (*cloudflare.CloudflareProfile, error) {
 	var dialer N.Dialer
 	outmanager := service.FromContext[adapter.OutboundManager](ctx)
@@ -162,7 +209,7 @@ func GetWarpProfile(ctx context.Context, profile *option.WARPProfile) (*cloudfla
 	}
 	cf, err := GetWarpProfileDialer(ctx, dialer, profile)
 	if err == nil || outmanager == nil {
-		return cf, nil
+		return cf, err
 	}
 
 	for _, dialer := range outmanager.Outbounds() {
@@ -187,18 +234,36 @@ func GetWarpProfileDialer(ctx context.Context, dialer N.Dialer, profile *option.
 		return api.CreateProfileLicense(ctx, profile.PrivateKey, profile.License)
 	}
 }
-func (w *WARPEndpoint) IsReady() bool {
-	if ok := w.isEndpointInitialized(); !ok {
-		return false
+
+// current is the WireGuard endpoint, or nil if there is none so far. It does not
+// wait: the app asks every node for its state when it lists them.
+func (w *WARPEndpoint) current() adapter.Endpoint {
+	select {
+	case <-w.created:
+		return w.endpoint
+	default:
+		return nil
 	}
-	return w.endpoint.IsReady()
 }
+
+func (w *WARPEndpoint) IsReady() bool {
+	inner := w.current()
+	return inner != nil && inner.IsReady()
+}
+
+// InterfaceUpdated lets the tunnel follow the device to another network.
+func (w *WARPEndpoint) InterfaceUpdated(ctx context.Context) {
+	if listener, isListener := w.current().(adapter.InterfaceUpdateListener); isListener {
+		listener.InterfaceUpdated(ctx)
+	}
+}
+
 func (w *WARPEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStatePostStart {
 		return nil
 	}
 	scope.Add(w.Close)
-	go w.startHandler()
+	go w.create()
 	return nil
 }
 
@@ -207,23 +272,37 @@ func (w *WARPEndpoint) Close() error {
 }
 
 func (w *WARPEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if ok := w.isEndpointInitialized(); !ok {
-		return nil, E.New("endpoint not initialized")
+	inner, err := w.inner(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return w.endpoint.DialContext(ctx, network, destination)
+	return inner.DialContext(ctx, network, destination)
 }
 
 func (w *WARPEndpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if ok := w.isEndpointInitialized(); !ok {
-		return nil, E.New("endpoint not initialized")
+	inner, err := w.inner(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return w.endpoint.ListenPacket(ctx, destination)
+	return inner.ListenPacket(ctx, destination)
 }
 
-func (w *WARPEndpoint) isEndpointInitialized() bool {
-	w.mtx.Lock()
-	defer w.mtx.Unlock()
-	return w.endpoint != nil
+// inner waits for the endpoint, but not for as long as it may take to register.
+func (w *WARPEndpoint) inner(ctx context.Context) (adapter.Endpoint, error) {
+	timeout := time.NewTimer(C.TCPTimeout)
+	defer timeout.Stop()
+	select {
+	case <-w.created:
+	case <-timeout.C:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-w.scope.Context().Done():
+		return nil, net.ErrClosed
+	}
+	if inner := w.current(); inner != nil {
+		return inner, nil
+	}
+	return nil, E.New("endpoint not initialized")
 }
 
 func (w *WARPEndpoint) DisplayType() string {

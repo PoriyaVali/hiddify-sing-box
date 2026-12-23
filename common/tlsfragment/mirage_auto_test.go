@@ -157,6 +157,73 @@ func TestMirageBookIgnoresVerdictsAboutAShapeItLeft(t *testing.T) {
 	require.Equal(t, book.candidates[1], book.Current("a"), "one burst must move the server one step, not three")
 }
 
+// A failure is taken back by a success of the same shape, whichever comes last:
+// an answer slower than the silence limit, or one lost connection out of
+// several opened together.
+func TestMirageBookTakesAFailureBack(t *testing.T) {
+	t.Parallel()
+	book := newMirageBook(defaultShape())
+	require.Equal(t, 0, book.pick("a"))
+	book.report("a", 0, false)
+	require.Equal(t, book.candidates[1], book.Current("a"))
+	book.report("a", 0, true)
+	require.Equal(t, defaultShape(), book.Current("a"))
+	book.report("a", 0, false)
+	require.Equal(t, defaultShape(), book.Current("a"), "it is a proven shape now")
+
+	// Not once another shape has worked: that one is as good.
+	book.report("a", 0, false)
+	book.report("a", 1, true)
+	book.report("a", 0, true)
+	require.Equal(t, book.candidates[1], book.Current("a"))
+}
+
+// A server that does not take a ClientHello in several records answers each
+// with an alert and ends on the untouched one. Others must not start there: it
+// shows the name, and nothing says that their network needs it.
+func TestMirageBookKeepsARefusalToItsServer(t *testing.T) {
+	t.Parallel()
+	book := newMirageBook(defaultShape())
+	off := indexOf(t, book, MirageShape{Off: true})
+	for index := book.pick("a"); index != off; index = book.pick("a") {
+		book.refuse("a", index)
+	}
+	book.report("a", off, true)
+	require.Equal(t, MirageShape{Off: true}, book.Current("a"))
+	require.Equal(t, 0, book.pick("b"))
+
+	// The network dropping every cut hello is another matter.
+	for index := book.pick("b"); index != off; index = book.pick("b") {
+		book.report("b", index, false)
+	}
+	book.report("b", off, true)
+	require.Equal(t, off, book.pick("c"))
+}
+
+func TestMirageAnswer(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		first   []byte
+		verdict mirageVerdict
+	}{
+		"server hello":                 {[]byte{22, 3, 3, 0, 122, 2, 0, 0, 118}, mirageThrough},
+		"the first byte of one":        {[]byte{22}, mirageThrough},
+		"warning before a hello":       {[]byte{21, 3, 3, 0, 2, 1, 112}, mirageThrough},
+		"fatal alert":                  {[]byte{21, 3, 3, 0, 2, 2, 50}, mirageRefused},
+		"a page put in by the network": {[]byte("HTTP/1.1 403 Forbidden\r\n"), mirageDropped},
+	} {
+		require.Equal(t, test.verdict, mirageAnswer(test.first), name)
+	}
+}
+
+// Both cores have callers that close a connection after five seconds, counted
+// from before the dial: mihomo's tunnel and the outbound monitor's URL test. A
+// silence limit they never reach is no limit.
+func TestMirageSilenceIsShorterThanItsCallersPatience(t *testing.T) {
+	t.Parallel()
+	require.LessOrEqual(t, mirageSilence+2*time.Second, 5*time.Second)
+}
+
 func TestMirageBookNeverRunsOut(t *testing.T) {
 	t.Parallel()
 	book := newMirageBook(defaultShape())
@@ -195,14 +262,19 @@ func TestMirageBookStaysBounded(t *testing.T) {
 // censor is a TCP proxy in front of a real TLS server. It reads the whole
 // first ClientHello, keeping its TLS record boundaries, and either forwards
 // the connection, resets it, or goes silent - the three things the carriers
-// measured in 2026 do.
+// measured in 2026 do. It can also forward it late, or refuse it in the name of
+// the server.
 type censorVerdict int
 
 const (
 	censorPass censorVerdict = iota
 	censorReset
 	censorSilence
+	censorLate
+	censorAlert
 )
+
+const censorDelay = 500 * time.Millisecond
 
 type censor struct {
 	listener net.Listener
@@ -294,6 +366,12 @@ func (c *censor) handle(conn net.Conn) {
 		c.mu.Lock()
 		c.held = append(c.held, conn)
 		c.mu.Unlock()
+		return
+	case censorLate:
+		time.Sleep(censorDelay)
+	case censorAlert:
+		conn.Write([]byte{21, 3, 3, 0, 2, 2, 50})
+		conn.Close()
 		return
 	}
 	backend, err := net.Dial("tcp", c.backend)
@@ -431,6 +509,36 @@ func TestAdaptiveMirageOutlastsSilence(t *testing.T) {
 	require.True(t, results[fragmented], "the untouched hello must get through")
 	require.True(t, results[fragmented+1], "and keep getting through")
 	require.Equal(t, MirageShape{Off: true}, book.Current("www.example.com|"+address))
+}
+
+// A weak network can take longer than the silence limit. The connection is
+// alive, so it completes, and its shape is the one that works.
+func TestAdaptiveMirageHearsALateAnswer(t *testing.T) {
+	t.Parallel()
+	address := newCensor(t, tlsBackend(t), func([]byte, int) censorVerdict { return censorLate }).listener.Addr().String()
+	book := testBook(censorDelay / 5)
+	require.Equal(t, []bool{true, true}, handshakes(t, book, address, 2, 5*time.Second))
+	require.Equal(t, defaultShape(), book.Current("www.example.com|"+address))
+	require.Equal(t, defaultShape(), book.Current("another server"))
+}
+
+// Not every server takes a ClientHello in more than one record. It answers with
+// an alert, which is no success: the untouched hello is.
+func TestAdaptiveMirageLeavesARefusedShape(t *testing.T) {
+	t.Parallel()
+	address := newCensor(t, tlsBackend(t), func(_ []byte, records int) censorVerdict {
+		if records > 1 {
+			return censorAlert
+		}
+		return censorPass
+	}).listener.Addr().String()
+	book := testBook(time.Second)
+	fragmented := len(book.candidates) - 1
+	results := handshakes(t, book, address, fragmented+2, 3*time.Second)
+	require.NotContains(t, results[:fragmented], true)
+	require.Equal(t, []bool{true, true}, results[fragmented:])
+	require.Equal(t, MirageShape{Off: true}, book.Current("www.example.com|"+address))
+	require.Equal(t, defaultShape(), book.Current("another server"))
 }
 
 // A caller that gives up before the silence limit has learned nothing about

@@ -8,7 +8,9 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -19,13 +21,13 @@ type Packet struct {
 }
 
 type uploadQueue struct {
-	reader          io.ReadCloser
+	reader          common.TypedValue[io.ReadCloser]
 	nomore          bool
 	pushedPackets   chan Packet
 	writeCloseMutex sync.Mutex
 	heap            uploadHeap
 	nextSeq         uint64
-	closed          bool
+	closed          atomic.Bool
 	maxPackets      int
 }
 
@@ -34,7 +36,6 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
 		pushedPackets: make(chan Packet, maxPackets),
 		heap:          uploadHeap{},
 		nextSeq:       0,
-		closed:        false,
 		maxPackets:    maxPackets,
 	}
 }
@@ -42,7 +43,7 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
 func (h *uploadQueue) Push(p Packet) error {
 	h.writeCloseMutex.Lock()
 	defer h.writeCloseMutex.Unlock()
-	if h.closed {
+	if h.closed.Load() {
 		return E.New("packet queue closed")
 	}
 	if h.nomore {
@@ -58,15 +59,14 @@ func (h *uploadQueue) Push(p Packet) error {
 func (h *uploadQueue) Close() error {
 	h.writeCloseMutex.Lock()
 	defer h.writeCloseMutex.Unlock()
-	if !h.closed {
-		h.closed = true
+	if !h.closed.Swap(true) {
 		runtime.Gosched() // hope Read() gets the packet
 	f:
 		for {
 			select {
 			case p := <-h.pushedPackets:
 				if p.Reader != nil {
-					h.reader = p.Reader
+					h.reader.Store(p.Reader)
 				}
 			default:
 				break f
@@ -74,17 +74,17 @@ func (h *uploadQueue) Close() error {
 		}
 		close(h.pushedPackets)
 	}
-	if h.reader != nil {
-		return h.reader.Close()
+	if reader := h.reader.Load(); reader != nil {
+		return reader.Close()
 	}
 	return nil
 }
 
 func (h *uploadQueue) Read(b []byte) (int, error) {
-	if h.reader != nil {
-		return h.reader.Read(b)
+	if reader := h.reader.Load(); reader != nil {
+		return reader.Read(b)
 	}
-	if h.closed {
+	if h.closed.Load() {
 		return 0, io.EOF
 	}
 	if len(h.heap) == 0 {
@@ -93,8 +93,11 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if packet.Reader != nil {
-			h.reader = packet.Reader
-			return h.reader.Read(b)
+			h.reader.Store(packet.Reader)
+			if h.closed.Load() { // before there was a reader to close
+				packet.Reader.Close()
+			}
+			return packet.Reader.Read(b)
 		}
 		heap.Push(&h.heap, packet)
 	}

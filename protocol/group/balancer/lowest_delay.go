@@ -1,30 +1,26 @@
 package balancer
 
 import (
-	"sync"
-
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	N "github.com/sagernet/sing/common/network"
 )
 
+// LowestDelay sends everything to one node, the fastest.
 type LowestDelay struct {
-	outbounds        map[string][]adapter.Outbound
-	udpOutbounds     []adapter.Outbound
+	base
 	selectedOutbound map[string]adapter.Outbound
-
-	mu sync.Mutex
 }
 
 func NewLowestDelay(outbounds []adapter.Outbound, options option.BalancerOutboundOptions) *LowestDelay {
-	couts := convertOutbounds(outbounds)
-	return &LowestDelay{
-		outbounds: couts,
-		selectedOutbound: map[string]adapter.Outbound{
-			N.NetworkUDP: couts[N.NetworkUDP][0],
-			N.NetworkTCP: couts[N.NetworkTCP][0],
-		},
+	s := &LowestDelay{
+		base:             newBase(outbounds, options),
+		selectedOutbound: make(map[string]adapter.Outbound),
 	}
+	for network, nodes := range s.pool.nodes {
+		s.selectedOutbound[network] = nodes[0]
+	}
+	return s
 }
 
 var _ Strategy = (*LowestDelay)(nil)
@@ -35,24 +31,32 @@ func (s *LowestDelay) Now() string {
 
 	return s.selectedOutbound[N.NetworkTCP].Tag()
 }
-func (s *LowestDelay) UpdateOutboundsInfo(history map[string]*adapter.URLTestHistory) bool {
-	min, _ := getMinDelay(s.outbounds, history)
 
-	s.mu.Lock()
-	changed := false
-	for net, out := range min {
-		changed = changed || out.Tag() != s.selectedOutbound[net].Tag()
-	}
-	s.selectedOutbound = min
-	s.mu.Unlock()
-	return changed
-}
-func (s *LowestDelay) Select(metadata adapter.InboundContext, net string, touch bool) adapter.Outbound {
+// UpdateOutboundsInfo moves to the fastest node if that is worth it: the
+// current one stopped working, or is slower by more than the tolerance. When
+// no node works the pick stays, as nothing says that another is better.
+func (s *LowestDelay) UpdateOutboundsInfo(history map[string]*adapter.URLTestHistory) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if net != N.NetworkTCP && net != N.NetworkUDP {
-		net = N.NetworkTCP
+	s.pool.update(history)
+	for network, sorted := range s.pool.sorted {
+		current, best := s.pool.score(s.selectedOutbound[network]), s.pool.score(sorted[0])
+		if !best.works() {
+			continue
+		}
+		if current.class() == best.class() && int(current.delay()) <= int(best.delay())+int(s.pool.tolerance) {
+			continue
+		}
+		s.selectedOutbound[network] = sorted[0]
 	}
-	return s.selectedOutbound[net]
+}
 
+func (s *LowestDelay) Select(metadata adapter.InboundContext, network string, touch bool) adapter.Outbound {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	network = poolNetwork(network)
+	if s.pool.blind(network) {
+		return s.pool.next(network, touch)
+	}
+	return s.selectedOutbound[network]
 }

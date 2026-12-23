@@ -97,6 +97,7 @@ func (u *RuleSetUpdater) Close() error {
 
 func (u *RuleSetUpdater) loopUpdate() {
 	nextUpdates := make([]time.Time, len(u.ruleSets))
+	failures := make([]int, len(u.ruleSets)) //H
 	for i, ruleSet := range u.ruleSets {
 		nextUpdates[i] = ruleSet.lastUpdated.Add(ruleSet.updateInterval)
 	}
@@ -114,8 +115,13 @@ func (u *RuleSetUpdater) loopUpdate() {
 			if now.Before(nextUpdates[i]) {
 				continue
 			}
-			ruleSet.updateOnce()
-			nextUpdates[i] = now.Add(ruleSet.updateInterval)
+			if ruleSet.updateOnce() {
+				failures[i] = 0
+				nextUpdates[i] = now.Add(ruleSet.updateInterval)
+			} else { //H: not a whole interval later, which can be days
+				failures[i]++
+				nextUpdates[i] = time.Now().Add(ruleSet.retryDelay(failures[i]))
+			}
 			updated = true
 		}
 		if updated {

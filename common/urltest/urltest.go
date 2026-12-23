@@ -43,7 +43,9 @@ func (s *HistoryStorage) AddUpdateHook(hook *observable.Subscriber[struct{}]) {
 func (s *HistoryStorage) NotifyUpdated() {
 	s.access.RLock()
 	defer s.access.RUnlock()
-	s.notifyUpdated()
+	for _, updateHook := range s.updateHooks {
+		updateHook.Emit(struct{}{})
+	}
 }
 
 func (s *HistoryStorage) LoadURLTestHistory(tag string) *adapter.URLTestHistory {
@@ -55,43 +57,53 @@ func (s *HistoryStorage) LoadURLTestHistory(tag string) *adapter.URLTestHistory 
 	return s.delayHistory[tag]
 }
 
+// failedDelay is how the outbound monitor writes a failed test.
+const failedDelay = 65535
+
 func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
-	s.StoreURLTestHistory(tag, &adapter.URLTestHistory{
-		Delay: 65535,
-		Time:  time.Now(),
-	})
-	// s.access.Lock()
-	// // delete(s.delayHistory, tag)
-	// s.access.Unlock()
-	// s.notifyUpdated()
+	s.access.Lock()
+	delete(s.delayHistory, tag)
+	s.access.Unlock()
+	s.NotifyUpdated()
 }
 
+// StoreURLTestHistory keeps the result of an outbound that answered. A failed
+// test removes the entry, as upstream does: whoever finds one here takes the
+// outbound for a working one. The URL-test group adds its tolerance to the
+// delay it finds, and 65535 plus anything wraps around to almost nothing - the
+// group chose the dead outbound as the fastest.
+//
+// Entries are replaced, never changed: readers hold them without the lock.
 func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTestHistory) *adapter.URLTestHistory {
-	s.access.Lock()
-	if old, ok := s.delayHistory[tag]; ok && history != nil {
-		old.Delay = history.Delay
-		old.Time = history.Time
-		if history.IpInfo != nil {
-			old.IpInfo = history.IpInfo
-		}
-	} else {
-		s.delayHistory[tag] = history
+	if history == nil || history.Delay >= failedDelay {
+		s.DeleteURLTestHistory(tag)
+		return history
 	}
-	history = s.delayHistory[tag]
+	s.access.Lock()
+	if old := s.delayHistory[tag]; old != nil && history.IpInfo == nil && old.IpInfo != nil {
+		merged := *history
+		merged.IpInfo = old.IpInfo
+		history = &merged
+	}
+	s.delayHistory[tag] = history
 	s.access.Unlock()
-	s.notifyUpdated()
+	s.NotifyUpdated()
 	return history
 }
 
 func (s *HistoryStorage) AddOnlyIpToHistory(tag string, history *adapter.URLTestHistory) {
-	s.access.Lock()
-	if old, ok := s.delayHistory[tag]; ok && history != nil {
-		old.IpInfo = history.IpInfo
-	} else {
-		s.delayHistory[tag] = history
+	if history == nil {
+		return
 	}
+	s.access.Lock()
+	if old := s.delayHistory[tag]; old != nil {
+		merged := *old
+		merged.IpInfo = history.IpInfo
+		history = &merged
+	}
+	s.delayHistory[tag] = history
 	s.access.Unlock()
-	s.notifyUpdated()
+	s.NotifyUpdated()
 }
 
 func (s *HistoryStorage) UpdateURLTestHistory(stored map[string]*adapter.URLTestHistory, deleted []string) {
@@ -101,12 +113,6 @@ func (s *HistoryStorage) UpdateURLTestHistory(stored map[string]*adapter.URLTest
 		delete(s.delayHistory, tag)
 	}
 	maps.Copy(s.delayHistory, stored)
-}
-
-func (s *HistoryStorage) notifyUpdated() {
-	for _, updateHook := range s.updateHooks {
-		updateHook.Emit(struct{}{})
-	}
 }
 
 func (s *HistoryStorage) Close() error {

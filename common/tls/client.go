@@ -195,6 +195,14 @@ func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr
 	if err != nil {
 		return nil, err
 	}
+	if mirageConn := adaptiveMirageConn(config, conn); mirageConn != nil { //H
+		return d.dialMirage(ctx, destination, config, mirageConn)
+	}
+	return clientHandshake(ctx, conn, config)
+}
+
+// clientHandshake is the handshake of a dial, which owns conn.
+func clientHandshake(ctx context.Context, conn net.Conn, config Config) (Conn, error) {
 	tlsConn, err := aTLS.ClientHandshake(ctx, conn, config)
 	if err != nil {
 		if !errors.Is(err, errRealityVerificationFailed) {
